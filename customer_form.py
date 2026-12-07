@@ -1,11 +1,93 @@
 """客戶填單收集表（獨立版，公網畀客戶用）
 
-客戶逐欄填 -> 多個型號撳「➕ 加型號」-> 撳「生成」-> copy 標準文字發返我哋。
-唔接 token、唔寫文檔、唔使 login，安全。
+客戶逐欄填 -> 多個型號撳「➕ 加型號」-> 撳「生成標準格式文字」。
+生成即時自動 copy + 提交去共用騰訊文檔「待確認」queue（本機／雲端都通）。
 """
 import streamlit as st
 import calendar
-from datetime import date
+import csv as _csv
+import json as _json
+import os as _os
+import uuid as _uuid
+from datetime import date, datetime as _datetime
+
+_BASE_DIR = _os.path.dirname(_os.path.abspath(__file__))
+PENDING_FILE = _os.path.join(_BASE_DIR, "pending.jsonl")
+CLIENTS_CSV = _os.path.join(_BASE_DIR, "clients.csv")
+
+
+def _load_clients() -> list:
+    """客戶 ↔ file_id：優先 Streamlit secrets（雲端 [[clients]]），再 merge 本地 clients.csv。
+    同 cargo_text_parser.py 嘅 load_clients() 用同一份設定，兩邊唔使各自維護。"""
+    rows = []
+    try:
+        sec = st.secrets.get("clients", [])
+        if isinstance(sec, list):
+            for c in sec:
+                if isinstance(c, dict) and c.get("client_name"):
+                    rows.append({
+                        "client_name": str(c.get("client_name", "")),
+                        "file_id": str(c.get("file_id", "")),
+                        "tab_id": str(c.get("tab_id", "")),
+                        "cols": str(c.get("cols", "")),
+                    })
+    except Exception:
+        pass
+    try:
+        with open(CLIENTS_CSV, encoding="utf-8-sig", newline="") as _f:
+            for _r in _csv.DictReader(_f):
+                _nm = str(_r.get("client_name") or "").strip()
+                if not _nm:
+                    continue
+                rows = [x for x in rows if str(x.get("client_name", "")).strip().upper() != _nm.upper()]
+                rows.append({
+                    "client_name": _nm,
+                    "file_id": str(_r.get("file_id") or "").strip(),
+                    "tab_id": str(_r.get("tab_id") or "").strip(),
+                    "cols": str(_r.get("cols") or "").strip(),
+                })
+    except Exception:
+        pass
+    return rows
+
+
+def _match_client(company: str, month: int) -> dict:
+    """用『公司名 + 月份』對 clients（例 HT + 11 -> HT 11月）；對唔到就返空 dict。"""
+    comp = (company or "").strip().upper()
+    if not comp:
+        return {}
+    _rows = _load_clients()
+    _target = f"{comp} {month}月".upper()
+    # 1) 公司 + 日期月份（HT + 11 -> HT 11月；KAN + 12 -> KAN 12月）
+    for _r in _rows:
+        if str(_r.get("client_name") or "").strip().upper() == _target:
+            return _r
+    # 2) 公司名本身已經連月份／本身冇月份（KAN 12月 / RS / EFAIR / 試驗）
+    #    只認全名完全相等——唔好做前綴符合，否則 HT + 12月 會誤對落 HT 11月
+    for _r in _rows:
+        if str(_r.get("client_name") or "").strip().upper() == comp:
+            return _r
+    return {}
+
+
+def _submit_pending(text: str, company: str, month: int, matched: dict, seq: str = "") -> str:
+    """客戶生成文字時寫入共用騰訊文檔 queue；回傳單 id。本機/雲端都用同一份。"""
+    _now = _datetime.now()
+    _pid = _now.strftime("%Y%m%d-%H%M%S") + "-" + _uuid.uuid4().hex[:4].upper()
+    _rec = {
+        "id": _pid,
+        "ts": _now.strftime("%Y-%m-%d %H:%M:%S"),
+        "company": (company or "").strip(),
+        "seq": (seq or "").strip(),
+        "month": f"{month}月",
+        "client_name": str(matched.get("client_name") or "").strip() if matched else "",
+        "file_id": str(matched.get("file_id") or "").strip() if matched else "",
+        "tab_id": str(matched.get("tab_id") or "").strip() if matched else "",
+        "text": text,
+        "status": "pending",
+    }
+    import ef_queue
+    return ef_queue.append_queue(_rec)
 
 INOUT_OPTIONS = ["收貨", "送貨", "自提", "提貨", "轉倉(收)", "轉倉(出)",
                  "寄貨DHL", "寄貨FEDEX", "寄貨UPS", "順豐寄付", "順豐到付",
@@ -106,6 +188,14 @@ def main():
             lines.append("")
             lines.append(f"地址 : {f_addr.strip()}")
         st.session_state["cf_text"] = "\n".join(lines)
+        # 生成即時：自動 copy + 提交去待確認 queue（唔使再撳第二個掣）
+        _matched = _match_client(f_comp.strip().upper(), sel_m)
+        try:
+            _submit_pending(st.session_state["cf_text"], f_comp.strip().upper(), sel_m, _matched, f_seq.strip())
+            st.session_state["cf_submit_ok"] = str(_matched.get("client_name") or "")
+        except Exception as _e:
+            st.session_state["cf_submit_err"] = str(_e)
+        st.session_state["cf_auto_copy"] = True
 
     st.divider()
     if st.button("🔄 重填（清空表格，唔使 F5）", key="cf_reset"):
@@ -118,25 +208,37 @@ def main():
     if st.session_state.get("cf_text"):
         txt = st.session_state["cf_text"]
         st.code(txt, language="text")
-        import json as _json
         import streamlit.components.v1 as _components
         _payload = _json.dumps(txt, ensure_ascii=False)
-        _btn_html = (
+        # 真 HTML 掣：客戶親手撳 = user gesture，瀏覽先肯寫入剪貼板
+        # 一撳就 copy，send WeChat / email 都用得
+        _copy_html = (
             '<div style="text-align:center;padding:4px">'
             '<button id="cpb" onclick="_docp()" style="background:#ff4b4b;color:#fff;border:none;'
-            'border-radius:8px;padding:10px 22px;font-size:16px;cursor:pointer">📲 一鍵複製文字</button>'
-            '<p id="cpm" style="display:none;color:#0a8a3a;font-weight:600;margin:8px 0 0">✅ 已複製，係微信比番我地就得</p>'
+            'border-radius:8px;padding:10px 22px;font-size:16px;cursor:pointer">'
+            '✅ 文字已生成 👉🏻按此 "一鍵複製" 回傳到微信📤</button>'
+            '<p id="cpm" style="display:none;color:#0a8a3a;font-weight:600;margin:8px 0 0"></p>'
             '</div>'
             '<script>const S=' + _payload + ';'
             'function _docp(){var ta=document.createElement("textarea");ta.value=S;'
             'ta.style.position="fixed";ta.style.opacity="0";document.body.appendChild(ta);'
             'ta.focus();ta.select();var ok=false;try{ok=document.execCommand("copy");}catch(e){}'
             'document.body.removeChild(ta);'
-            'if(navigator.clipboard&&navigator.clipboard.writeText){try{navigator.clipboard.writeText(S);}catch(e){}}'
-            'document.getElementById("cpm").style.display="block";'
-            'document.getElementById("cpb").textContent=ok?"✅ 已複製":"❌ 複製唔到，請長按上面文字手動copy";}'
-            '</script>')
-        _components.html(_btn_html, height=100)
+            'if(navigator.clipboard&&navigator.clipboard.writeText){'
+            'try{navigator.clipboard.writeText(S);ok=true;}catch(e){}}'
+            'var m=document.getElementById("cpm");m.style.display="block";'
+            'm.textContent=ok?"✅ 已複製，去 WeChat 貼上就得":'
+            '"❌ 複製唔到，請長按上面文字手動 copy";'
+            'if(ok){document.getElementById("cpb").textContent="✅已複制📤請回傳到微信";'
+            'document.getElementById("cpb").style.background="#0a8a3a";}}'
+            '</script>'
+        )
+        _components.html(_copy_html, height=100)
+
+        # 生成時已靜默提交去待確認；畫面唔再出綠色/黃色提示，客人淨係見到紅色掣
+        st.session_state.pop("cf_auto_copy", None)
+        st.session_state.pop("cf_submit_ok", None)
+        st.session_state.pop("cf_submit_err", None)
 
 
 if __name__ == "__main__":
