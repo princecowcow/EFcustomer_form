@@ -8,8 +8,16 @@ import calendar
 import csv as _csv
 import json as _json
 import os as _os
+import re as _re
 import uuid as _uuid
-from datetime import date, datetime as _datetime
+from datetime import datetime as _datetime, timedelta as _timedelta, timezone as _timezone
+
+_HK_TZ = _timezone(_timedelta(hours=8), "HKT")
+
+
+def _hk_now():
+    """香港時間（UTC+8）；Cloud 伺服器多數用 UTC，唔可以直接 datetime.now()。"""
+    return _datetime.now(_HK_TZ)
 
 _BASE_DIR = _os.path.dirname(_os.path.abspath(__file__))
 PENDING_FILE = _os.path.join(_BASE_DIR, "pending.jsonl")
@@ -72,7 +80,7 @@ def _match_client(company: str, month: int) -> dict:
 
 def _submit_pending(text: str, company: str, month: int, matched: dict, seq: str = "") -> str:
     """客戶生成文字時寫入共用騰訊文檔 queue；回傳單 id。本機/雲端都用同一份。"""
-    _now = _datetime.now()
+    _now = _hk_now()
     _pid = _now.strftime("%Y%m%d-%H%M%S") + "-" + _uuid.uuid4().hex[:4].upper()
     _rec = {
         "id": _pid,
@@ -91,9 +99,71 @@ def _submit_pending(text: str, company: str, month: int, matched: dict, seq: str
 
 INOUT_OPTIONS = ["收貨", "送貨", "自提", "提貨", "轉倉(收)", "轉倉(出)",
                  "寄貨DHL", "寄貨FEDEX", "寄貨UPS", "順豐寄付", "順豐到付",
-                 "收貨 FEDEX", "收貨 DHL", "收貨 UPS", "收貨 順豐", "收票"]
+                 "收貨 FEDEX", "收貨 DHL", "收貨 UPS", "收貨 順豐",
+                 "收貨京東", "京東到付", "京東寄付", "收票"]
 
 CIRCLED_NUMS = ["➊", "➋", "➌", "➍", "➎", "➏", "➐", "➑", "➒", "➓"]
+
+_OUT_KW = ("送", "寄", "順豐", "寄付", "到付")
+_IN_KW = ("收", "進", "入", "退")
+
+
+def _inout_direction(inout) -> str:
+    """由「進出」判斷方向：'in'（收/入/提貨）、'out'（送/出/自提/寄）、''（唔理）。
+    提貨 = 去供應商提貨（正數）；自提 = 客自己上門攞（負數）；
+    收票只係俾司機睇，唔參與數量方向檢查。"""
+    s = str(inout or "").strip()
+    if not s:
+        return ""
+    if "收票" in s:
+        return ""
+    if "(收)" in s or "（收）" in s:
+        return "in"
+    if "(出)" in s or "（出）" in s:
+        return "out"
+    if s.startswith(_IN_KW):
+        return "in"
+    if "自提" in s:
+        return "out"
+    if s.startswith("提") or "提貨" in s:
+        return "in"
+    if any(k in s for k in _OUT_KW):
+        return "out"
+    return ""
+
+
+def _qty_number(v):
+    """由數量字串抽數字（-900 / 900pcs / 1,200 / +500）；抽唔到回 None。"""
+    s = str(v if v is not None else "").strip()
+    if not s:
+        return None
+    m = _re.search(r"[-+−]?\s*\d[\d,，]*(?:\.\d+)?", s)
+    if not m:
+        return None
+    num = m.group(0).replace(",", "").replace("，", "").replace("−", "-").replace(" ", "")
+    try:
+        return float(num)
+    except ValueError:
+        return None
+
+
+def _qty_sign_issues(inout, models):
+    """庫存規則：進（收/入）= 正數、出（送/提/寄）= 負數。
+    回 [(第幾組, 原本填嘅數, 建議值), ...]，用嚟即場提醒客戶。"""
+    d = _inout_direction(inout)
+    issues = []
+    if not d:
+        return issues
+    for idx, m in enumerate(models or [], 1):
+        raw = str(m.get("qty", "") or "").strip()
+        qty = _qty_number(raw)
+        if qty is None or qty == 0:
+            continue
+        if d == "out" and qty > 0:
+            issues.append((idx, raw, f"-{abs(qty):g}"))
+        elif d == "in" and qty < 0:
+            issues.append((idx, raw, f"{abs(qty):g}"))
+    return issues
 
 
 def main():
@@ -101,7 +171,7 @@ def main():
     st.title("📋 信杰電子 · 客戶填單")
     st.divider()
 
-    today = date.today()
+    today = _hk_now().date()
     years = list(range(today.year - 2, today.year + 2))
     dc1, dc2, dc3, dc4 = st.columns([0.7, 0.6, 0.6, 3.6])
     _spacer = "<div style='height:1.8rem'></div>"
@@ -151,6 +221,19 @@ def main():
         st.session_state["cf_models"].append({"mpn": "", "qty": "", "remark": ""})
         st.rerun()
 
+    # 庫存規則即場提醒：進（收貨）= 正數、出（送貨/自提/寄貨）= 負數
+    _sign_issues = _qty_sign_issues(f_inout, st.session_state["cf_models"])
+    if _sign_issues:
+        _is_out = _inout_direction(f_inout) == "out"
+        _dir_txt = "出貨" if _is_out else "進貨"
+        _want = "負數，例如 -900" if _is_out else "正數，例如 900"
+        st.error(
+            f"⚠️ 數量方向唔啱：「進出」你揀咗 **{f_inout}**（{_dir_txt}），"
+            f"數量要打 **{_want}**。\n\n"
+            + "\n".join(f"- 第 {i} 組：你填咗 {raw} → 請改做 **{fix}**"
+                        for i, raw, fix in _sign_issues)
+        )
+
     if st.button("📋 生成標準格式文字", type="primary", key="cf_gen"):
         missing = []
         if not f_comp.strip():
@@ -168,6 +251,9 @@ def main():
                 missing.append(f"數量（第 {idx} 組）")
         if missing:
             st.error("⚠️ 尚有必填欄位未填：\n\n" + "\n".join("• " + x for x in missing) + "\n\n請填好再生成。")
+            return
+        if _sign_issues:
+            st.error("⚠️ 數量方向唔啱，未生成。請按上面紅色提示改好數量，再撳一次「生成」。")
             return
         date_display = f"{sel_y}年{sel_m}月{sel_d}日"
         lines = [f"日期 : {date_display}", f"公司 : {f_company}"]
